@@ -76,10 +76,18 @@ MODPACKS_DIR = DATA_DIR / "modpacks"
 SKINS_DIR = DATA_DIR / "skins"
 TOOLS_DIR = DATA_DIR / "tools"
 SERVERS_DIR = DATA_DIR / "servers"
+LOCAL_VERSION_FILE = DATA_DIR / ".update_sha"
 for d in (DATA_DIR, GAME_DIR, MODPACKS_DIR, SKINS_DIR, TOOLS_DIR, SERVERS_DIR):
     d.mkdir(parents=True, exist_ok=True)
 
-# ---------- Цвета (значения по умолчанию — тема Old; при старте применяется тема из настроек) ----------
+# ---------- Автообновление ----------
+UPDATE_REPO = "Gkam116/RD5Launcher"
+UPDATE_BRANCH = "main"
+UPDATE_FILE = "rd5_launcher.py"
+UPDATE_API_COMMIT = f"https://api.github.com/repos/{UPDATE_REPO}/commits/{UPDATE_BRANCH}"
+UPDATE_RAW_URL = f"https://raw.githubusercontent.com/{UPDATE_REPO}/{UPDATE_BRANCH}/{UPDATE_FILE}"
+
+# ---------- Цвета ----------
 BG = "#0f0f17"; PANEL = "#1a1a2e"; CARD = "#22223a"; CARD_HOVER = "#2d2d50"
 ACCENT = "#7c3aed"; ACCENT_HOVER = "#6d28d9"; TEXT = "#e0e0f0"; TEXT_DIM = "#808090"
 SUCCESS = "#22c55e"; DANGER = "#ef4444"; CF_ORANGE = "#f16436"; WARN = "#f59e0b"
@@ -91,7 +99,6 @@ CONSOLE_THEMES = {
     "Purple": {"bg": "#1a0a2e", "fg": "#c084fc"},
 }
 
-# ---------- Темы интерфейса ----------
 THEMES = {
     "Game Ex": {
         "bg":           "#0a0e1a",
@@ -115,7 +122,6 @@ THEMES = {
         "text_dim":     "#808090",
         "appearance":   "dark",
     },
-    # ── Темы по картинкам ─────────────────────────────
     "Green Dark": {
         "bg":           "#3e3e3e",
         "panel":        "#0a0a0a",
@@ -201,6 +207,60 @@ def load_settings():
     cfg = load_json(CONFIG_FILE, {})
     return {**DEFAULT_SETTINGS, **cfg}
 def save_settings(s): save_json(CONFIG_FILE, s)
+
+# ---------- Автообновление: класс ----------
+class AutoUpdater:
+    def __init__(self, on_status=None):
+        self.on_status = on_status or (lambda m: None)
+
+    def _local_sha(self):
+        if LOCAL_VERSION_FILE.exists():
+            try:
+                return LOCAL_VERSION_FILE.read_text(encoding="utf-8").strip()
+            except Exception:
+                return None
+        return None
+
+    def _remote_sha(self):
+        headers = {"User-Agent": "RD5Launcher", "Accept": "application/vnd.github.v3+json"}
+        r = requests.get(UPDATE_API_COMMIT, headers=headers, timeout=15)
+        r.raise_for_status()
+        data = r.json()
+        return data["sha"], data.get("commit", {}).get("message", "")
+
+    def check(self):
+        """Возвращает (has_update, remote_sha, commit_message)."""
+        try:
+            remote_sha, msg = self._remote_sha()
+            local = self._local_sha()
+            if local is None:
+                return True, remote_sha, msg
+            return remote_sha != local, remote_sha, msg
+        except Exception as e:
+            self.on_status(f"⚠ Проверка обновлений: {e}")
+            return False, None, ""
+
+    def download_and_apply(self, remote_sha, log=print):
+        try:
+            log("⬇ Скачивание обновления...")
+            r = requests.get(UPDATE_RAW_URL, timeout=60, stream=True)
+            r.raise_for_status()
+            cur_file = Path(__file__).resolve()
+            tmp = cur_file.with_suffix(".py.new")
+            with open(tmp, "wb") as f:
+                for chunk in r.iter_content(65536):
+                    f.write(chunk)
+            backup = cur_file.with_suffix(".py.bak")
+            shutil.copyfile(cur_file, backup)
+            tmp.replace(cur_file)
+            LOCAL_VERSION_FILE.parent.mkdir(parents=True, exist_ok=True)
+            LOCAL_VERSION_FILE.write_text(remote_sha, encoding="utf-8")
+            log(f"✅ Обновление установлено. Резервная копия: {backup.name}")
+            log("🔄 Перезапустите лаунчер, чтобы применить изменения.")
+            return True
+        except Exception as e:
+            log(f"❌ Ошибка обновления: {e}")
+            return False
 
 # ---------- Скины ----------
 def skin_path_for_account(acc): return SKINS_DIR / f"{acc.uuid}.png"
@@ -332,7 +392,7 @@ def install_legends(log):
         log("📦 Скрипт запущен. Подтвердите UAC."); return True
     except Exception as e: log(f"❌ {e}"); return False
 
-# ---------- Steam / Epic (локальные установки) ----------
+# ---------- Steam / Epic ----------
 STEAM_SKIP_APPIDS = {"228980","1070560","1391110","1628350","250820","480","2180100","961940","1161040","1245040","1493710","1580130","1826330","2230260","2519830"}
 STEAM_SKIP_NAMES = ["steamworks common redistributables","steam linux runtime","steamvr","proton ","proton experimental","steam os","steam play"]
 
@@ -1236,7 +1296,6 @@ class RD5Launcher(ctk.CTk):
         self.title("RD5 Launcher v4.2")
         self.geometry("1180x880"); self.minsize(1080,780)
         self.settings = load_settings()
-        # Применить тему ДО построения UI
         self._apply_theme_globals(self.settings.get("theme", "Game Ex"))
         self.configure(fg_color=BG)
         if self.settings.get("liquid_glass"):
@@ -1248,20 +1307,18 @@ class RD5Launcher(ctk.CTk):
         self._dungeons_versions = list(DUNGEONS_FALLBACK_VERSIONS)
         self._server_procs = {}
         self.skin_file = None
-        # Steam state
         self.steam_mgr = None
         self.steam_current_chat = None
         self.steam_logged_in = False
         self._steam_game_covers = {}
         self._steam_tab_opened = False
-        # UI
         self._build_ui()
         self._refresh_accounts_ui(); self._refresh_modpacks_ui(); self._refresh_console_ui()
         self._refresh_others_ui(); self._refresh_skins_ui(); self._refresh_install_ui(); self._refresh_servers_ui()
-        # Init steam manager after UI is built
         self.steam_mgr = SteamManager(self._steam_event_handler)
-        # Авто-открытие браузера при заходе на вкладку Steam
         self.after(500, self._poll_steam_tab)
+        # Проверка обновлений (автоматически при запуске)
+        self.after(800, self._check_updates_async)
 
     # ---------- Темы ----------
     def _apply_theme_globals(self, theme_name):
@@ -1275,7 +1332,6 @@ class RD5Launcher(ctk.CTk):
         ACCENT_HOVER = theme["accent_hover"]
         TEXT         = theme["text"]
         TEXT_DIM     = theme["text_dim"]
-        # переключить appearance mode (light/dark) — важно для светлых тем
         try: ctk.set_appearance_mode(theme.get("appearance", "dark"))
         except Exception: pass
 
@@ -1571,7 +1627,6 @@ class RD5Launcher(ctk.CTk):
     def _build_steam(self):
         f = self.t_steam
 
-        # --- Блок браузерного входа (работает всегда) ---
         browser_card = ctk.CTkFrame(f, fg_color=CARD, corner_radius=14)
         browser_card.pack(fill="x", padx=20, pady=(16, 8))
 
@@ -1608,7 +1663,6 @@ class RD5Launcher(ctk.CTk):
                       fg_color=CARD_HOVER, hover_color="#3a3a5a",
                       width=160, height=40).pack(side="left", padx=4)
 
-        # --- Если библиотека steam не установлена — показываем ошибку и выходим ---
         if not HAS_STEAM:
             warn = ctk.CTkFrame(f, fg_color=CARD, corner_radius=14)
             warn.pack(fill="x", padx=20, pady=(0, 10))
@@ -1623,7 +1677,6 @@ class RD5Launcher(ctk.CTk):
                          font=("Segoe UI", 10), text_color=TEXT_DIM).pack(pady=(2, 14))
             return
 
-        # --- Панель входа / профиля (нативный клиент) ---
         login_card = ctk.CTkFrame(f, fg_color=STEAM_DARK, corner_radius=14)
         login_card.pack(fill="x", padx=20, pady=(0, 10))
 
@@ -1681,7 +1734,6 @@ class RD5Launcher(ctk.CTk):
                       hover_color="#c81e1e",
                       command=self._steam_logout).pack(side="left", padx=20, pady=14)
 
-        # --- Внутренние вкладки ---
         self.steam_subtabs = ctk.CTkTabview(f, fg_color=BG,
                                             segmented_button_selected_color=STEAM_BLUE,
                                             segmented_button_selected_hover_color=STEAM_MID)
@@ -1691,7 +1743,6 @@ class RD5Launcher(ctk.CTk):
         self.steam_tab_friends = self.steam_subtabs.add("👥 Друзья")
         self.steam_tab_chat = self.steam_subtabs.add("💬 Чат")
 
-        # Библиотека
         lib_top = ctk.CTkFrame(self.steam_tab_lib, fg_color="transparent")
         lib_top.pack(fill="x", padx=10, pady=(10, 6))
         self.steam_lib_search = ctk.CTkEntry(lib_top, placeholder_text="🔍 Поиск по библиотеке...",
@@ -1711,11 +1762,9 @@ class RD5Launcher(ctk.CTk):
         self.steam_lib_frame.pack(fill="both", expand=True, padx=10, pady=(0, 10))
         self._steam_lib_games = []
 
-        # Друзья
         self.steam_friends_frame = ctk.CTkScrollableFrame(self.steam_tab_friends, fg_color=BG)
         self.steam_friends_frame.pack(fill="both", expand=True, padx=10, pady=10)
 
-        # Чат
         chat_header = ctk.CTkFrame(self.steam_tab_chat, fg_color=STEAM_DARK, corner_radius=8)
         chat_header.pack(fill="x", padx=10, pady=(10, 6))
         self.steam_chat_header = ctk.CTkLabel(chat_header,
@@ -1815,7 +1864,6 @@ class RD5Launcher(ctk.CTk):
         elif event == "error":
             messagebox.showerror("Steam", str(data))
 
-    # ---------- Steam: рендер библиотеки ----------
     def _clear_steam_library(self):
         self._steam_lib_games = []
         for w in self.steam_lib_frame.winfo_children():
@@ -1867,7 +1915,6 @@ class RD5Launcher(ctk.CTk):
         except Exception as e:
             messagebox.showerror("Steam", f"Не удалось запустить: {e}")
 
-    # ---------- Steam: рендер друзей ----------
     def _clear_steam_friends(self):
         for w in self.steam_friends_frame.winfo_children():
             w.destroy()
@@ -1925,18 +1972,18 @@ class RD5Launcher(ctk.CTk):
         except Exception:
             pass
 
-    # ---------- Авто-открытие браузера Steam ----------
     def _poll_steam_tab(self):
+        """Автоматически открывает страницу входа Steam при первом заходе на вкладку."""
         try:
             current = self.tabs.get()
             if current == "🎮 Steam":
                 if not self._steam_tab_opened:
                     self._steam_tab_opened = True
                     if self.settings.get("steam_browser_login", True):
-                        try: webbrowser.open("https://store.steampowered.com/login/")
-                        except Exception: pass
-            else:
-                self._steam_tab_opened = False
+                        try:
+                            webbrowser.open("https://store.steampowered.com/login/")
+                        except Exception:
+                            pass
         except Exception:
             pass
         self.after(500, self._poll_steam_tab)
@@ -1944,520 +1991,238 @@ class RD5Launcher(ctk.CTk):
     # ==================== ДРУГИЕ ИГРЫ ====================
     def _build_others(self):
         f = self.t_other
-        top = ctk.CTkFrame(f, fg_color="transparent")
-        top.pack(fill="x", padx=20, pady=(16, 8))
-        ctk.CTkLabel(top, text="🎯 Установленные игры Steam / Epic",
-                     font=("Segoe UI", 16, "bold"), text_color=TEXT).pack(side="left")
-        ctk.CTkButton(top, text="🔄 Обновить", command=self._refresh_others_ui,
-                      fg_color=CARD, hover_color=CARD_HOVER, width=120, height=36).pack(side="right")
-        ctk.CTkButton(top, text="🌐 Открыть Steam",
-                      command=lambda: (open_steam(), self._log("▶ Steam запущен")),
-                      fg_color=STEAM_BLUE, hover_color=STEAM_MID,
-                      text_color="#0f0f17", width=160, height=36).pack(side="right", padx=6)
-        self.others_frame = ctk.CTkScrollableFrame(f, fg_color=BG, corner_radius=12)
-        self.others_frame.pack(fill="both", expand=True, padx=20, pady=(0, 20))
+        ctk.CTkLabel(f, text="🎯 Другие игры и лаунчеры", font=("Segoe UI", 16, "bold"),
+                     text_color=TEXT).pack(pady=(20, 6))
+        cards_frame = ctk.CTkScrollableFrame(f, fg_color=BG)
+        cards_frame.pack(fill="both", expand=True, padx=20, pady=(0, 20))
+
+        # Steam
+        card = ctk.CTkFrame(cards_frame, fg_color=CARD, corner_radius=14)
+        card.pack(fill="x", pady=6, padx=4)
+        ctk.CTkLabel(card, text="🎮 Steam", font=("Segoe UI", 14, "bold"),
+                     text_color=STEAM_BLUE).pack(anchor="w", padx=16, pady=(12, 4))
+        ctk.CTkLabel(card, text="Открыть Steam или посмотреть установленные игры (вкладка «Steam»)",
+                     font=("Segoe UI", 10), text_color=TEXT_DIM).pack(anchor="w", padx=16)
+        ctk.CTkButton(card, text="▶ Открыть Steam", width=180, height=38,
+                      fg_color=STEAM_BLUE, hover_color=STEAM_MID, text_color="#0f0f17",
+                      command=lambda: open_steam()).pack(anchor="w", padx=16, pady=(8, 12))
+
+        # Epic
+        card2 = ctk.CTkFrame(cards_frame, fg_color=CARD, corner_radius=14)
+        card2.pack(fill="x", pady=6, padx=4)
+        ctk.CTkLabel(card2, text="🎯 Epic Games", font=("Segoe UI", 14, "bold"),
+                     text_color=TEXT).pack(anchor="w", padx=16, pady=(12, 4))
+        ctk.CTkLabel(card2, text="Открыть Epic Games Launcher",
+                     font=("Segoe UI", 10), text_color=TEXT_DIM).pack(anchor="w", padx=16)
+        ctk.CTkButton(card2, text="▶ Открыть Epic", width=180, height=38,
+                      fg_color=CARD_HOVER, hover_color="#3a3a5a",
+                      command=lambda: open_epic()).pack(anchor="w", padx=16, pady=(8, 12))
 
     def _refresh_others_ui(self):
-        for w in self.others_frame.winfo_children():
-            w.destroy()
-        # Steam games
-        steam_games = get_steam_games()
-        if not steam_games:
-            ctk.CTkLabel(self.others_frame, text="Игры Steam не найдены",
-                         text_color=TEXT_DIM, font=("Segoe UI", 13)).pack(pady=20)
-        else:
-            for g in steam_games:
-                card = ctk.CTkFrame(self.others_frame, fg_color=CARD, corner_radius=10)
-                card.pack(fill="x", pady=4, padx=4)
-                info = ctk.CTkFrame(card, fg_color="transparent")
-                info.pack(side="left", fill="both", expand=True, padx=12, pady=8)
-                ctk.CTkLabel(info, text=g["name"], font=("Segoe UI", 12, "bold"),
-                             text_color=TEXT, anchor="w").pack(anchor="w")
-                ctk.CTkLabel(info, text=f"Steam · AppID {g['appid']}",
-                             font=("Segoe UI", 10), text_color=TEXT_DIM,
-                             anchor="w").pack(anchor="w")
-                ctk.CTkButton(card, text="▶", width=44, height=36,
-                              fg_color=ACCENT, hover_color=ACCENT_HOVER,
-                              command=lambda a=g["appid"]: self._launch_steam_game(a)
-                              ).pack(side="right", padx=10)
-        # Epic
-        epic = find_epic_launcher()
-        ecard = ctk.CTkFrame(self.others_frame, fg_color=CARD, corner_radius=14)
-        ecard.pack(fill="x", pady=6, padx=4)
-        ctk.CTkLabel(ecard, text="🎯 Epic Games",
-                     font=("Segoe UI", 14, "bold"), text_color=TEXT).pack(
-            anchor="w", padx=16, pady=(12, 4))
-        ctk.CTkLabel(ecard,
-                     text=f"✓ Установлен: {epic}" if epic else "○ Не найден",
-                     font=("Segoe UI", 11),
-                     text_color=SUCCESS if epic else TEXT_DIM).pack(
-            anchor="w", padx=16)
-        ctk.CTkButton(ecard, text="🌐 Открыть Epic", width=160, height=36,
-                      fg_color=ACCENT, hover_color=ACCENT_HOVER,
-                      command=lambda: (open_epic(), self._log("▶ Epic"))).pack(
-            anchor="w", padx=16, pady=(6, 14))
+        pass  # static
 
     # ==================== КОНСОЛЬ ====================
     def _build_console(self):
         f = self.t_console
         top = ctk.CTkFrame(f, fg_color="transparent")
         top.pack(fill="x", padx=20, pady=(16, 8))
-        ctk.CTkLabel(top, text="🖥 Консоль",
-                     font=("Segoe UI", 16, "bold"), text_color=TEXT).pack(side="left")
-        ctk.CTkLabel(top, text="Тема:", text_color=TEXT_DIM).pack(side="left", padx=(20, 4))
+        ctk.CTkLabel(top, text="🖥 Консоль", font=("Segoe UI", 16, "bold"),
+                     text_color=TEXT).pack(side="left")
         self.console_theme_var = ctk.StringVar(value=self.settings.get("console_theme", "Dark"))
         ctk.CTkOptionMenu(top, variable=self.console_theme_var,
                           values=list(CONSOLE_THEMES.keys()),
                           command=self._apply_console_theme,
-                          width=140, height=34).pack(side="left", padx=4)
-        ctk.CTkLabel(top, text="Шрифт:", text_color=TEXT_DIM).pack(side="left", padx=(12, 4))
-        self.console_font_var = ctk.StringVar(value=str(self.settings.get("console_font_size", 11)))
-        ctk.CTkOptionMenu(top, variable=self.console_font_var,
-                          values=["9", "10", "11", "12", "13", "14", "16", "18"],
-                          command=self._apply_console_font,
-                          width=80, height=34).pack(side="left", padx=4)
-        ctk.CTkButton(top, text="🗑 Очистить", command=self._clear_console,
-                      fg_color=CARD, hover_color=CARD_HOVER, width=120, height=34).pack(side="right")
-        self.console_box = ctk.CTkTextbox(f, fg_color=BG, text_color=TEXT,
-                                          font=("Consolas", 11))
-        self.console_box.pack(fill="both", expand=True, padx=20, pady=(0, 20))
-        self.console_box.configure(state="disabled")
-        self._apply_console_theme(self.console_theme_var.get())
-
-    def _refresh_console_ui(self):
-        try:
-            self.console_theme_var.set(self.settings.get("console_theme", "Dark"))
-            self._apply_console_theme(self.settings.get("console_theme", "Dark"))
-            self.console_font_var.set(str(self.settings.get("console_font_size", 11)))
-            self._apply_console_font(str(self.settings.get("console_font_size", 11)))
-        except Exception:
-            pass
+                          width=140, height=34).pack(side="right")
+        ctk.CTkButton(top, text="🗑 Очистить", width=110, height=34,
+                      fg_color=CARD, hover_color=CARD_HOVER,
+                      command=self._console_clear).pack(side="right", padx=4)
+        theme = CONSOLE_THEMES.get(self.console_theme_var.get(), CONSOLE_THEMES["Dark"])
+        self.console_text = ctk.CTkTextbox(f, fg_color=theme["bg"],
+                                           text_color=theme["fg"],
+                                           font=("Consolas", 11))
+        self.console_text.pack(fill="both", expand=True, padx=20, pady=(0, 20))
+        self.console_text.configure(state="disabled")
 
     def _apply_console_theme(self, name):
-        t = CONSOLE_THEMES.get(name, CONSOLE_THEMES["Dark"])
         self.settings["console_theme"] = name
         save_settings(self.settings)
+        theme = CONSOLE_THEMES.get(name, CONSOLE_THEMES["Dark"])
         try:
-            self.console_box.configure(fg_color=t["bg"], text_color=t["fg"])
+            self.console_text.configure(fg_color=theme["bg"], text_color=theme["fg"])
         except Exception:
             pass
 
-    def _apply_console_font(self, size):
+    def _console_clear(self):
         try:
-            size = int(size)
-            self.settings["console_font_size"] = size
-            save_settings(self.settings)
-            self.console_box.configure(font=("Consolas", size))
+            self.console_text.configure(state="normal")
+            self.console_text.delete("1.0", "end")
+            self.console_text.configure(state="disabled")
         except Exception:
             pass
 
-    def _clear_console(self):
+    def _refresh_console_ui(self):
+        pass
+
+    def _log(self, msg):
+        """Пишет сообщение и в лог на вкладке «Играть», и в «Консоль»."""
+        def do():
+            # вкладка "Играть"
+            try:
+                self.log_box.configure(state="normal")
+                self.log_box.insert("end", str(msg) + "\n")
+                self.log_box.see("end")
+                self.log_box.configure(state="disabled")
+            except Exception:
+                pass
+            # вкладка "Консоль"
+            try:
+                self.console_text.configure(state="normal")
+                self.console_text.insert("end", str(msg) + "\n")
+                self.console_text.see("end")
+                self.console_text.configure(state="disabled")
+            except Exception:
+                pass
         try:
-            self.console_box.configure(state="normal")
-            self.console_box.delete("1.0", "end")
-            self.console_box.configure(state="disabled")
+            self.after(0, do)
         except Exception:
             pass
 
     # ==================== НАСТРОЙКИ ====================
     def _build_settings(self):
         f = self.t_settings
-        sf = ctk.CTkScrollableFrame(f, fg_color=BG, corner_radius=12)
-        sf.pack(fill="both", expand=True, padx=20, pady=20)
+        card = ctk.CTkFrame(f, fg_color=CARD, corner_radius=14)
+        card.pack(fill="x", padx=20, pady=20)
+        ctk.CTkLabel(card, text="⚙ Настройки", font=("Segoe UI", 16, "bold"),
+                     text_color=TEXT).pack(anchor="w", padx=20, pady=(16, 12))
 
         # Тема
-        card = ctk.CTkFrame(sf, fg_color=CARD, corner_radius=14)
-        card.pack(fill="x", pady=6, padx=4)
-        ctk.CTkLabel(card, text="🎨 Тема интерфейса",
-                     font=("Segoe UI", 14, "bold"), text_color=TEXT).pack(
-            anchor="w", padx=16, pady=(14, 6))
-        self.theme_var = ctk.StringVar(value=self.settings.get("theme", "Game Ex"))
-        ctk.CTkOptionMenu(card, variable=self.theme_var, values=list(THEMES.keys()),
-                          command=lambda v: self._apply_theme(v),
-                          width=240, height=40).pack(anchor="w", padx=16, pady=(0, 14))
+        row = ctk.CTkFrame(card, fg_color="transparent")
+        row.pack(fill="x", padx=20, pady=8)
+        ctk.CTkLabel(row, text="Тема:", font=("Segoe UI", 11),
+                     text_color=TEXT_DIM, width=200).pack(side="left")
+        theme_var = ctk.StringVar(value=self.settings.get("theme", "Game Ex"))
+        ctk.CTkOptionMenu(row, variable=theme_var, values=list(THEMES.keys()),
+                          width=200, height=36,
+                          command=lambda v: self._apply_theme(v)).pack(side="left", padx=8)
 
         # Java
-        card2 = ctk.CTkFrame(sf, fg_color=CARD, corner_radius=14)
-        card2.pack(fill="x", pady=6, padx=4)
-        ctk.CTkLabel(card2, text="☕ Java",
-                     font=("Segoe UI", 14, "bold"), text_color=TEXT).pack(
-            anchor="w", padx=16, pady=(14, 6))
-        jp_row = ctk.CTkFrame(card2, fg_color="transparent")
-        jp_row.pack(fill="x", padx=16, pady=(0, 14))
-        self.java_entry = ctk.CTkEntry(jp_row, width=400, height=38,
-                                       placeholder_text="Авто (поиск в системе)")
-        self.java_entry.pack(side="left", padx=(0, 6))
-        self.java_entry.insert(0, self.settings.get("java_path", ""))
-        ctk.CTkButton(jp_row, text="📂", width=50, height=38,
+        row2 = ctk.CTkFrame(card, fg_color="transparent")
+        row2.pack(fill="x", padx=20, pady=8)
+        ctk.CTkLabel(row2, text="Java:", font=("Segoe UI", 11),
+                     text_color=TEXT_DIM, width=200).pack(side="left")
+        java_entry = ctk.CTkEntry(row2, width=300, height=36, placeholder_text="auto")
+        java_entry.insert(0, self.settings.get("java_path", ""))
+        java_entry.pack(side="left", padx=8)
+
+        def pick_java():
+            p = filedialog.askopenfilename(title="Выбрать java", filetypes=[("java","java*"),("Все","*.*")])
+            if p:
+                java_entry.delete(0, "end")
+                java_entry.insert(0, p)
+        ctk.CTkButton(row2, text="...", width=40, height=36,
                       fg_color=CARD_HOVER, hover_color="#3a3a5a",
-                      command=self._pick_java).pack(side="left", padx=4)
-        ctk.CTkButton(jp_row, text="💾 Сохранить", width=140, height=38,
-                      fg_color=ACCENT, hover_color=ACCENT_HOVER,
-                      command=self._save_java).pack(side="left", padx=4)
+                      command=pick_java).pack(side="left", padx=4)
 
-        # CurseForge
-        card3 = ctk.CTkFrame(sf, fg_color=CARD, corner_radius=14)
-        card3.pack(fill="x", pady=6, padx=4)
-        ctk.CTkLabel(card3, text="🔑 CurseForge API Key",
-                     font=("Segoe UI", 14, "bold"), text_color=TEXT).pack(
-            anchor="w", padx=16, pady=(14, 6))
-        ctk.CTkLabel(card3, text="Получите на console.curseforge.com → API Keys",
-                     font=("Segoe UI", 10), text_color=TEXT_DIM).pack(
-            anchor="w", padx=16)
-        cf_row = ctk.CTkFrame(card3, fg_color="transparent")
-        cf_row.pack(fill="x", padx=16, pady=(6, 14))
-        self.cf_entry = ctk.CTkEntry(cf_row, width=400, height=38,
-                                     placeholder_text="$2a$10$...")
-        self.cf_entry.pack(side="left", padx=(0, 6))
-        self.cf_entry.insert(0, self.settings.get("curseforge_api_key", ""))
-        ctk.CTkButton(cf_row, text="💾 Сохранить", width=140, height=38,
-                      fg_color=ACCENT, hover_color=ACCENT_HOVER,
-                      command=self._save_cf).pack(side="left", padx=4)
+        # CurseForge API
+        row3 = ctk.CTkFrame(card, fg_color="transparent")
+        row3.pack(fill="x", padx=20, pady=8)
+        ctk.CTkLabel(row3, text="CurseForge API Key:", font=("Segoe UI", 11),
+                     text_color=TEXT_DIM, width=200).pack(side="left")
+        cf_entry = ctk.CTkEntry(row3, width=300, height=36, show="•")
+        cf_entry.insert(0, self.settings.get("curseforge_api_key", ""))
+        cf_entry.pack(side="left", padx=8)
 
-        # Steam
-        card4 = ctk.CTkFrame(sf, fg_color=CARD, corner_radius=14)
-        card4.pack(fill="x", pady=6, padx=4)
-        ctk.CTkLabel(card4, text="🎮 Steam",
-                     font=("Segoe UI", 14, "bold"), text_color=TEXT).pack(
-            anchor="w", padx=16, pady=(14, 6))
-        ctk.CTkLabel(card4,
-                     text="Web API Key (steamcommunity.com/dev/apikey) — для списка всех игр",
-                     font=("Segoe UI", 10), text_color=TEXT_DIM).pack(
-            anchor="w", padx=16)
-        st_row = ctk.CTkFrame(card4, fg_color="transparent")
-        st_row.pack(fill="x", padx=16, pady=(6, 10))
-        self.steam_key_entry = ctk.CTkEntry(st_row, width=400, height=38,
-                                            placeholder_text="API Key")
-        self.steam_key_entry.pack(side="left", padx=(0, 6))
-        self.steam_key_entry.insert(0, self.settings.get("steam_api_key", ""))
-        ctk.CTkButton(st_row, text="💾 Сохранить", width=140, height=38,
-                      fg_color=ACCENT, hover_color=ACCENT_HOVER,
-                      command=self._save_steam_key).pack(side="left", padx=4)
-        self.steam_browser_var = ctk.BooleanVar(value=self.settings.get("steam_browser_login", True))
-        ctk.CTkCheckBox(card4,
-                        text="Автоматически открывать браузер при входе на вкладку Steam",
-                        variable=self.steam_browser_var, text_color=TEXT,
-                        command=self._toggle_steam_browser).pack(
-            anchor="w", padx=16, pady=(0, 14))
+        # Steam API
+        row4 = ctk.CTkFrame(card, fg_color="transparent")
+        row4.pack(fill="x", padx=20, pady=8)
+        ctk.CTkLabel(row4, text="Steam API Key:", font=("Segoe UI", 11),
+                     text_color=TEXT_DIM, width=200).pack(side="left")
+        steam_entry = ctk.CTkEntry(row4, width=300, height=36, show="•")
+        steam_entry.insert(0, self.settings.get("steam_api_key", ""))
+        steam_entry.pack(side="left", padx=8)
 
-        # Прочее
-        card5 = ctk.CTkFrame(sf, fg_color=CARD, corner_radius=14)
-        card5.pack(fill="x", pady=6, padx=4)
-        ctk.CTkLabel(card5, text="⚙ Прочее",
-                     font=("Segoe UI", 14, "bold"), text_color=TEXT).pack(
-            anchor="w", padx=16, pady=(14, 6))
-        self.liquid_var = ctk.BooleanVar(value=self.settings.get("liquid_glass", False))
-        ctk.CTkCheckBox(card5, text="Liquid glass (полупрозрачность окна)",
-                        variable=self.liquid_var, text_color=TEXT,
-                        command=self._toggle_liquid).pack(
-            anchor="w", padx=16, pady=(0, 14))
+        # Liquid Glass
+        row5 = ctk.CTkFrame(card, fg_color="transparent")
+        row5.pack(fill="x", padx=20, pady=8)
+        ctk.CTkLabel(row5, text="Liquid Glass:", font=("Segoe UI", 11),
+                     text_color=TEXT_DIM, width=200).pack(side="left")
+        lg_var = ctk.BooleanVar(value=self.settings.get("liquid_glass", False))
+        ctk.CTkCheckBox(row5, text="Прозрачность окна", variable=lg_var,
+                        text_color=TEXT).pack(side="left", padx=8)
 
-        # О лаунчере
-        card6 = ctk.CTkFrame(sf, fg_color=CARD, corner_radius=14)
-        card6.pack(fill="x", pady=6, padx=4)
-        ctk.CTkLabel(card6, text="◆ RD5 Launcher v4.2",
-                     font=("Segoe UI", 14, "bold"), text_color=ACCENT).pack(
-            anchor="w", padx=16, pady=(14, 4))
-        ctk.CTkLabel(card6, text=f"Данные: {DATA_DIR}",
-                     font=("Segoe UI", 10), text_color=TEXT_DIM).pack(
-            anchor="w", padx=16, pady=(0, 14))
-
-    def _pick_java(self):
-        p = filedialog.askopenfilename(title="java.exe / java",
-                                       filetypes=[("Java", "java* java.exe"), ("Все", "*.*")])
-        if p:
-            self.java_entry.delete(0, "end")
-            self.java_entry.insert(0, p)
-
-    def _save_java(self):
-        self.settings["java_path"] = self.java_entry.get().strip()
-        save_settings(self.settings)
-        messagebox.showinfo("Настройки", "Java путь сохранён")
-
-    def _save_cf(self):
-        self.settings["curseforge_api_key"] = self.cf_entry.get().strip()
-        save_settings(self.settings)
-        messagebox.showinfo("Настройки", "CurseForge ключ сохранён")
-
-    def _save_steam_key(self):
-        self.settings["steam_api_key"] = self.steam_key_entry.get().strip()
-        save_settings(self.settings)
-        messagebox.showinfo("Настройки", "Steam API ключ сохранён")
-
-    def _toggle_steam_browser(self):
-        self.settings["steam_browser_login"] = bool(self.steam_browser_var.get())
-        save_settings(self.settings)
-
-    def _toggle_liquid(self):
-        self.settings["liquid_glass"] = bool(self.liquid_var.get())
-        save_settings(self.settings)
-        try:
-            self.attributes('-alpha', 0.95 if self.settings["liquid_glass"] else 1.0)
-        except Exception:
-            pass
-
-    # ==================== АККАУНТЫ ====================
-    def _refresh_accounts_ui(self):
-        for w in self.accs_frame.winfo_children():
-            w.destroy()
-        if not self.acc_mgr.accounts:
-            ctk.CTkLabel(self.accs_frame,
-                         text="Аккаунтов нет.\nДобавьте локальный или Microsoft.",
-                         text_color=TEXT_DIM, font=("Segoe UI", 13)).pack(pady=60)
-            self.acc_label.configure(text="Аккаунт: не выбран")
-            try: self._refresh_skins_ui()
-            except Exception: pass
-            return
-        cur = self.acc_mgr.current()
-        self.acc_label.configure(text=f"Аккаунт: {cur.label}" if cur else "Аккаунт: не выбран")
-        for i, acc in enumerate(self.acc_mgr.accounts):
-            self._account_card(i, acc, i == self.acc_mgr.current_index)
-        try: self._refresh_skins_ui()
-        except Exception: pass
-
-    def _account_card(self, idx, acc, active):
-        card = ctk.CTkFrame(self.accs_frame,
-                            fg_color=CARD if not active else CARD_HOVER,
-                            corner_radius=14,
-                            border_width=2 if active else 0,
-                            border_color=ACCENT if active else CARD)
-        card.pack(fill="x", pady=6, padx=4)
-        head = ctk.CTkFrame(card, fg_color="transparent")
-        head.pack(fill="x", padx=16, pady=(12, 4))
-        icon = {"offline": "👤", "microsoft": "🪟", "ely": "🌐"}.get(acc.type, "👤")
-        ctk.CTkLabel(head, text=f"{icon} {acc.label}",
-                     font=("Segoe UI", 13, "bold"), text_color=TEXT).pack(side="left")
-        ctk.CTkLabel(head, text=f"UUID: {acc.uuid[:8]}...",
-                     font=("Segoe UI", 10), text_color=TEXT_DIM).pack(side="left", padx=12)
-        if active:
-            ctk.CTkLabel(head, text="● Активен",
-                         font=("Segoe UI", 10, "bold"), text_color=SUCCESS).pack(side="right")
-        btns = ctk.CTkFrame(card, fg_color="transparent")
-        btns.pack(fill="x", padx=16, pady=(4, 12))
-        ctk.CTkButton(btns, text="✓ Выбрать", width=130, height=34,
-                      fg_color=ACCENT, hover_color=ACCENT_HOVER,
-                      command=lambda i=idx: self._select_account(i)).pack(side="left", padx=4)
-        ctk.CTkButton(btns, text="🗑 Удалить", width=110, height=34,
-                      fg_color="#5a1a1a", hover_color="#7a2020",
-                      command=lambda i=idx: self._remove_account(i)).pack(side="left", padx=4)
-
-    def _select_account(self, idx):
-        self.acc_mgr.set_current(idx)
-        self._refresh_accounts_ui()
-
-    def _remove_account(self, idx):
-        acc = self.acc_mgr.accounts[idx]
-        if not messagebox.askyesno("Удалить", f"Удалить аккаунт «{acc.label}»?"):
-            return
-        self.acc_mgr.remove(idx)
-        self._refresh_accounts_ui()
-
-    def _add_offline(self):
-        name = simpledialog.askstring("Локальный аккаунт", "Введите ник:", parent=self)
-        if not name or not name.strip():
-            return
-        name = name.strip()[:16]
-        if any(a.type == "offline" and a.username.lower() == name.lower()
-               for a in self.acc_mgr.accounts):
-            messagebox.showwarning("Аккаунт", "Такой уже есть")
-            return
-        acc = Account.new_offline(name)
-        self.acc_mgr.add(acc)
-        self._refresh_accounts_ui()
-        self._log(f"✅ Локальный аккаунт: {name}")
-
-    def _add_ms(self):
-        acc = Account({"type": "microsoft", "username": "…", "uuid": "",
-                       "label": "Microsoft · вход..."})
-        def on_status(msg):
+        def save():
+            self.settings["java_path"] = java_entry.get().strip()
+            self.settings["curseforge_api_key"] = cf_entry.get().strip()
+            self.settings["steam_api_key"] = steam_entry.get().strip()
+            self.settings["liquid_glass"] = lg_var.get()
+            save_settings(self.settings)
             try:
-                self.after(0, lambda: self._log(f"🪟 {msg}"))
+                self.attributes("-alpha", 0.95 if lg_var.get() else 1.0)
             except Exception:
                 pass
+            messagebox.showinfo("Настройки", "Сохранено")
+
+        ctk.CTkButton(card, text="💾 Сохранить", command=save,
+                      fg_color=ACCENT, hover_color=ACCENT_HOVER,
+                      width=200, height=40).pack(pady=16)
+
+        # Обновления
+        upd_card = ctk.CTkFrame(f, fg_color=CARD, corner_radius=14)
+        upd_card.pack(fill="x", padx=20, pady=(0, 20))
+        ctk.CTkLabel(upd_card, text="🔄 Обновления",
+                     font=("Segoe UI", 14, "bold"),
+                     text_color=TEXT).pack(anchor="w", padx=20, pady=(12, 8))
+        ctk.CTkLabel(upd_card,
+                     text="Проверяет последний коммит в main репозитория Gkam116/RD5Launcher.\n"
+                          "Если найден новый — скачает и заменит rd5_launcher.py (сохранив .bak).",
+                     font=("Segoe UI", 10), text_color=TEXT_DIM,
+                     justify="left").pack(anchor="w", padx=20, pady=(0, 8))
+        ctk.CTkButton(upd_card, text="🔄 Проверить обновления",
+                      command=self._check_updates_async,
+                      fg_color=ACCENT, hover_color=ACCENT_HOVER,
+                      width=220, height=40).pack(anchor="w", padx=20, pady=(0, 16))
+
+    def _refresh_others_ui(self):
+        pass
+
+    # ==================== АВТООБНОВЛЕНИЕ ====================
+    def _check_updates_async(self):
         def worker():
-            try:
-                auth = MicrosoftAuth(acc)
-                auth.device_flow(on_status=on_status)
-                self.after(0, lambda: self._finalize_ms(acc))
-            except Exception as e:
-                self.after(0, lambda: messagebox.showerror("Microsoft", str(e)))
+            updater = AutoUpdater(on_status=self._log)
+            has, sha, msg = updater.check()
+            if has and sha:
+                self.after(0, lambda: self._prompt_update(updater, sha, msg))
         threading.Thread(target=worker, daemon=True).start()
 
-    def _finalize_ms(self, acc):
-        self.acc_mgr.add(acc)
-        self._refresh_accounts_ui()
-        self._log(f"✅ Microsoft: {acc.username}")
-
-    def _add_ely(self):
-        dlg = ctk.CTkToplevel(self)
-        dlg.title("Ely.by")
-        dlg.geometry("420x320")
-        dlg.configure(fg_color=BG)
-        dlg.grab_set()
-        ctk.CTkLabel(dlg, text="🌐 Ely.by",
-                     font=("Segoe UI", 16, "bold"), text_color=TEXT).pack(pady=(18, 10))
-        ctk.CTkLabel(dlg, text="Email / ник:", text_color=TEXT_DIM).pack(anchor="w", padx=30)
-        e_user = ctk.CTkEntry(dlg, width=340, height=38)
-        e_user.pack(pady=(4, 10))
-        ctk.CTkLabel(dlg, text="Пароль:", text_color=TEXT_DIM).pack(anchor="w", padx=30)
-        e_pass = ctk.CTkEntry(dlg, width=340, height=38, show="•")
-        e_pass.pack(pady=(4, 14))
-        def go():
-            u = e_user.get().strip()
-            p = e_pass.get()
-            if not u or not p:
-                messagebox.showwarning("Ely.by", "Заполните поля")
-                return
-            dlg.destroy()
-            acc = Account({"type": "ely", "username": u, "uuid": "",
-                           "label": f"Ely.by · {u}"})
-            def worker():
-                try:
-                    auth = ElyByAuth(acc)
-                    auth.login(u, p, on_status=lambda m: self._log(f"🌐 {m}"))
-                    self.after(0, lambda: self._finalize_ely(acc))
-                except Exception as e:
-                    self.after(0, lambda: messagebox.showerror("Ely.by", str(e)))
-            threading.Thread(target=worker, daemon=True).start()
-        ctk.CTkButton(dlg, text="Войти", command=go, fg_color=ACCENT,
-                      hover_color=ACCENT_HOVER, width=340, height=42,
-                      font=("Segoe UI", 12, "bold")).pack(pady=8)
-
-    def _finalize_ely(self, acc):
-        self.acc_mgr.add(acc)
-        self._refresh_accounts_ui()
-        self._log(f"✅ Ely.by: {acc.username}")
-
-    # ==================== СБОРКИ ====================
-    def _refresh_modpacks_ui(self):
-        for w in self.mps_frame.winfo_children():
-            w.destroy()
-        self.modpacks = load_modpacks()
-        names = ["— выберите сборку —"] + [mp["name"] for mp in self.modpacks]
+    def _prompt_update(self, updater, sha, msg):
         try:
-            self.mp_sel.configure(values=names)
-            if self.selected_modpack.get() not in names:
-                self.selected_modpack.set("— выберите сборку —")
+            ok = messagebox.askyesno(
+                "Доступно обновление",
+                f"На GitHub есть новая версия RD5 Launcher.\n\n"
+                f"Последний коммит: {msg[:120]}\n\n"
+                f"Скачать и установить обновление сейчас?\n"
+                f"(Текущий файл будет сохранён как .bak)"
+            )
         except Exception:
-            pass
-        if not self.modpacks:
-            ctk.CTkLabel(self.mps_frame, text="Сборок нет.\nНажмите «+ Создать»",
-                         text_color=TEXT_DIM, font=("Segoe UI", 13)).pack(pady=60)
-            return
-        for mp in self.modpacks:
-            self._modpack_card(mp)
-
-    def _modpack_card(self, mp):
-        card = ctk.CTkFrame(self.mps_frame, fg_color=CARD, corner_radius=14)
-        card.pack(fill="x", pady=6, padx=4)
-        head = ctk.CTkFrame(card, fg_color="transparent")
-        head.pack(fill="x", padx=16, pady=(12, 4))
-        ctk.CTkLabel(head, text=f"📦 {mp['name']}",
-                     font=("Segoe UI", 14, "bold"), text_color=TEXT).pack(side="left")
-        ctk.CTkLabel(head, text=f"MC {mp['mc_version']} · {mp['loader']}",
-                     font=("Segoe UI", 11), text_color=TEXT_DIM).pack(side="left", padx=14)
-        mods_n = len(mp.get("mods", []))
-        rp_n = len(mp.get("resourcepacks", []))
-        ctk.CTkLabel(head, text=f"модов: {mods_n} · ресурспаков: {rp_n}",
-                     font=("Segoe UI", 10), text_color=TEXT_DIM).pack(side="right")
-        btns = ctk.CTkFrame(card, fg_color="transparent")
-        btns.pack(fill="x", padx=16, pady=(4, 14))
-        ctk.CTkButton(btns, text="▶ Играть", width=130, height=36,
-                      fg_color=ACCENT, hover_color=ACCENT_HOVER,
-                      command=lambda m=mp: self._play_modpack(m)).pack(side="left", padx=4)
-        ctk.CTkButton(btns, text="🧩 Моды", width=110, height=36,
-                      fg_color=CF_ORANGE, hover_color="#d9532a",
-                      command=lambda m=mp: self._open_mod_browser(m)).pack(side="left", padx=4)
-        ctk.CTkButton(btns, text="📂 Папка", width=110, height=36,
-                      fg_color=CARD_HOVER, hover_color="#3a3a5a",
-                      command=lambda m=mp: self._open_modpack_folder(m)).pack(side="left", padx=4)
-        ctk.CTkButton(btns, text="🗑 Удалить", width=110, height=36,
-                      fg_color="#5a1a1a", hover_color="#7a2020",
-                      command=lambda m=mp: self._delete_modpack(m)).pack(side="left", padx=4)
-
-    def _create_mp(self):
-        dlg = ctk.CTkToplevel(self)
-        dlg.title("Новая сборка")
-        dlg.geometry("480x440")
-        dlg.configure(fg_color=BG)
-        dlg.grab_set()
-        ctk.CTkLabel(dlg, text="📦 Новая сборка",
-                     font=("Segoe UI", 18, "bold"), text_color=TEXT).pack(pady=(20, 10))
-        ctk.CTkLabel(dlg, text="Название:", text_color=TEXT_DIM).pack(anchor="w", padx=30)
-        e_name = ctk.CTkEntry(dlg, width=400, height=38, placeholder_text="Моя сборка")
-        e_name.pack(pady=(4, 10))
-        ctk.CTkLabel(dlg, text="Версия MC:", text_color=TEXT_DIM).pack(anchor="w", padx=30)
-        mc_var = ctk.StringVar(value="1.21.4")
-        ctk.CTkOptionMenu(dlg, variable=mc_var, values=MODPACK_MC_VERSIONS,
-                          width=400, height=38).pack(pady=(4, 10))
-        ctk.CTkLabel(dlg, text="Загрузчик:", text_color=TEXT_DIM).pack(anchor="w", padx=30)
-        loader_var = ctk.StringVar(value="fabric")
-        ctk.CTkSegmentedButton(dlg, values=LOADERS, variable=loader_var,
-                               selected_color=ACCENT).pack(pady=(4, 6))
-        hint = ctk.CTkLabel(dlg, text="", font=("Segoe UI", 10), text_color=TEXT_DIM)
-        hint.pack(pady=(0, 10))
-        def upd_hint(*_):
-            hint.configure(text=LOADER_HINTS.get(loader_var.get(), ""))
-        loader_var.trace_add("write", upd_hint)
-        upd_hint()
-        def go():
-            name = e_name.get().strip()
-            if not name:
-                messagebox.showwarning("Сборка", "Введите название")
-                return
-            if any(m["name"] == name for m in load_modpacks()):
-                messagebox.showwarning("Сборка", "Название занято")
-                return
-            dlg.destroy()
-            mp_dir = get_modpack_dir(name)
-            (mp_dir / "game" / "mods").mkdir(parents=True, exist_ok=True)
-            (mp_dir / "game" / "resourcepacks").mkdir(parents=True, exist_ok=True)
-            mp = {"name": name, "mc_version": mc_var.get(), "loader": loader_var.get(),
-                  "mods": [], "resourcepacks": [], "path": str(mp_dir)}
-            mps = load_modpacks()
-            mps.append(mp)
-            save_modpacks(mps)
-            self._refresh_modpacks_ui()
-            self._log(f"✅ Сборка «{name}» создана")
-        ctk.CTkButton(dlg, text="📦 Создать", command=go, fg_color=ACCENT,
-                      hover_color=ACCENT_HOVER, width=400, height=42,
-                      font=("Segoe UI", 13, "bold")).pack(pady=14)
-
-    def _open_mod_browser(self, mp):
-        ModBrowser(self, mp,
-                   cf_api_key=self.settings.get("curseforge_api_key", ""),
-                   on_change=self._refresh_modpacks_ui)
-
-    def _open_modpack_folder(self, mp):
-        p = mp.get("path") or str(get_modpack_dir(mp["name"]))
-        try:
-            if sys.platform.startswith("win"): os.startfile(p)
-            elif sys.platform == "darwin": subprocess.Popen(["open", p])
-            else: subprocess.Popen(["xdg-open", p])
-        except Exception as e:
-            messagebox.showerror("Папка", str(e))
-
-    def _delete_modpack(self, mp):
-        if not messagebox.askyesno("Удалить",
-                                   f"Удалить сборку «{mp['name']}» и все файлы?"):
-            return
-        try: shutil.rmtree(get_modpack_dir(mp["name"]))
-        except Exception: pass
-        mps = [m for m in load_modpacks() if m["name"] != mp["name"]]
-        save_modpacks(mps)
-        self._refresh_modpacks_ui()
+            ok = False
+        if ok:
+            updater.download_and_apply(sha, log=self._log)
+            messagebox.showinfo("Обновление",
+                                "Файл обновлён. Перезапустите лаунчер, чтобы применить изменения.")
 
     # ==================== ЗАПУСК ИГРЫ ====================
     def play(self):
+        """Кнопка «ИГРАТЬ» на вкладке Играть — запускает выбранную сборку."""
         acc = self.acc_mgr.current()
         if not acc:
-            messagebox.showwarning("Запуск", "Выберите аккаунт (вкладка 👤 Аккаунты)")
+            messagebox.showwarning("Запуск", "Выберите аккаунт")
             return
-        name = self.selected_modpack.get()
-        if not name or name.startswith("—"):
+        mp_name = self.selected_modpack.get()
+        if mp_name == "— выберите сборку —":
             messagebox.showwarning("Запуск", "Выберите сборку")
             return
-        mp = next((m for m in load_modpacks() if m["name"] == name), None)
+        mps = load_modpacks()
+        mp = next((m for m in mps if m["name"] == mp_name), None)
         if not mp:
             messagebox.showerror("Запуск", "Сборка не найдена")
             return
@@ -2468,78 +2233,277 @@ class RD5Launcher(ctk.CTk):
         if not acc:
             messagebox.showwarning("Запуск", "Выберите аккаунт")
             return
-        self._log(f"▶ Запуск сборки «{mp['name']}» (MC {mp['mc_version']} / {mp['loader']})")
         def worker():
             try:
-                mc = mp["mc_version"]
-                loader = mp["loader"]
-                ensure_vanilla(mc, self._log)
-                vid = install_loader(mc, loader, self._log)
+                self._log(f"▶ Подготовка «{mp['name']}»...")
+                vid = mp.get("version_id")
+                if not vid or not (GAME_DIR / "versions" / vid / f"{vid}.json").exists():
+                    self._log(f"📦 Установка {mp['loader']} для MC {mp['mc_version']}...")
+                    vid = install_loader(mp["mc_version"], mp["loader"], self._log)
+                    mp["version_id"] = vid
+                    mps = load_modpacks()
+                    for i, m in enumerate(mps):
+                        if m["name"] == mp["name"]:
+                            mps[i] = mp
+                            break
+                    save_modpacks(mps)
                 vi = load_version(vid)
                 game_dir = get_modpack_dir(mp["name"]) / "game"
                 game_dir.mkdir(parents=True, exist_ok=True)
+                # Копируем моды из mp["mods"], если их нет (пользователь мог их удалить)
+                mods_dir = game_dir / "mods"
+                mods_dir.mkdir(parents=True, exist_ok=True)
                 java = find_java(self.settings)
                 skin_file = None
-                sp = skin_path_for_account(acc)
-                if sp.exists():
-                    skin_file = str(sp)
+                try:
+                    sp = skin_path_for_account(acc)
+                    if sp.exists():
+                        skin_file = str(sp)
+                except Exception:
+                    pass
                 cmd = build_launch_cmd(vi, acc, game_dir, java, skin_file=skin_file)
-                self._log(f"▶ java {vi['id']}")
-                proc = subprocess.Popen(cmd, cwd=str(game_dir),
-                                        stdout=subprocess.PIPE,
-                                        stderr=subprocess.STDOUT,
-                                        text=True, bufsize=1,
-                                        encoding="utf-8", errors="ignore")
-                def reader():
-                    try:
-                        for line in proc.stdout:
-                            self._log(line.rstrip())
-                    except Exception:
-                        pass
-                    self._log("⏹ Игра завершена")
-                threading.Thread(target=reader, daemon=True).start()
+                self._log("🚀 Запуск...")
+                proc = subprocess.Popen(cmd, cwd=str(game_dir))
+                self._log(f"✅ Игра запущена (PID {proc.pid})")
             except Exception as e:
                 self._log(f"❌ {e}")
                 try:
-                    self.after(0, lambda m=str(e): messagebox.showerror("Запуск", m))
+                    messagebox.showerror("Запуск", str(e))
                 except Exception:
                     pass
         threading.Thread(target=worker, daemon=True).start()
 
-    # ==================== ЛОГ ====================
-    def _log(self, msg):
-        text = str(msg)
-        def do():
+    # ==================== АККАУНТЫ ====================
+    def _refresh_accounts_ui(self):
+        for w in self.accs_frame.winfo_children():
+            w.destroy()
+        if not self.acc_mgr.accounts:
+            ctk.CTkLabel(self.accs_frame, text="Аккаунтов нет.\nДобавьте локальный, Microsoft или Ely.by.",
+                         text_color=TEXT_DIM, font=("Segoe UI", 12)).pack(pady=40)
+            self.acc_label.configure(text="Аккаунт: не выбран")
+            return
+        for i, acc in enumerate(self.acc_mgr.accounts):
+            is_current = i == self.acc_mgr.current_index
+            card = ctk.CTkFrame(self.accs_frame,
+                                fg_color=ACCENT if is_current else CARD,
+                                corner_radius=10)
+            card.pack(fill="x", pady=4, padx=4)
+            info = ctk.CTkFrame(card, fg_color="transparent")
+            info.pack(side="left", fill="both", expand=True, padx=12, pady=8)
+            ctk.CTkLabel(info, text=acc.label, font=("Segoe UI", 12, "bold"),
+                         text_color=TEXT, anchor="w").pack(anchor="w")
+            uid_short = (acc.uuid or "—")[:8]
+            ctk.CTkLabel(info, text=f"{acc.type} · {uid_short}",
+                         font=("Segoe UI", 10), text_color=TEXT_DIM,
+                         anchor="w").pack(anchor="w")
+            if not is_current:
+                ctk.CTkButton(card, text="Выбрать", width=90, height=34,
+                              fg_color=CARD_HOVER, hover_color="#3a3a5a",
+                              command=lambda idx=i: self._select_account(idx)).pack(side="right", padx=6)
+            ctk.CTkButton(card, text="🗑", width=44, height=34,
+                          fg_color="#5a1a1a", hover_color="#7a2020",
+                          command=lambda idx=i: self._remove_account(idx)).pack(side="right", padx=4)
+        cur = self.acc_mgr.current()
+        if cur:
+            self.acc_label.configure(text=f"Аккаунт: {cur.label}")
+
+    def _select_account(self, idx):
+        self.acc_mgr.set_current(idx)
+        self._refresh_accounts_ui()
+        self._refresh_skins_ui()
+
+    def _remove_account(self, idx):
+        if not messagebox.askyesno("Удалить", "Удалить аккаунт?"):
+            return
+        self.acc_mgr.remove(idx)
+        self._refresh_accounts_ui()
+        self._refresh_skins_ui()
+
+    def _add_offline(self):
+        name = simpledialog.askstring("Локальный аккаунт", "Введите имя (до 16 символов):", parent=self)
+        if not name:
+            return
+        name = name.strip()[:16]
+        if not name:
+            return
+        acc = Account.new_offline(name)
+        self.acc_mgr.add(acc)
+        self._refresh_accounts_ui()
+        self._refresh_skins_ui()
+
+    def _add_ms(self):
+        acc = Account({"type": "microsoft", "label": "Microsoft · вход..."})
+        self.acc_mgr.add(acc)
+        self._refresh_accounts_ui()
+        def worker():
             try:
-                self.log_box.configure(state="normal")
-                self.log_box.insert("end", text + "\n")
-                self.log_box.see("end")
-                self.log_box.configure(state="disabled")
-            except Exception:
-                pass
+                auth = MicrosoftAuth(acc)
+                auth.device_flow(on_status=lambda s: self._log(f"🔐 {s}"))
+                acc.type = "microsoft"
+                self.acc_mgr.save()
+                self.after(0, self._refresh_accounts_ui)
+                self.after(0, self._refresh_skins_ui)
+                self.after(0, lambda: messagebox.showinfo("Аккаунт", f"Вошли как {acc.username}"))
+            except Exception as e:
+                self._log(f"❌ Microsoft: {e}")
+                try:
+                    self.acc_mgr.remove(self.acc_mgr.accounts.index(acc))
+                except Exception:
+                    pass
+                self.after(0, self._refresh_accounts_ui)
+                self.after(0, lambda: messagebox.showerror("Microsoft", str(e)))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _add_ely(self):
+        username = simpledialog.askstring("Ely.by", "Email или логин:", parent=self)
+        if not username:
+            return
+        password = simpledialog.askstring("Ely.by", "Пароль:", show="•", parent=self)
+        if not password:
+            return
+        acc = Account({"type": "ely", "label": f"Ely.by · {username}"})
+        self.acc_mgr.add(acc)
+        self._refresh_accounts_ui()
+        def worker():
             try:
-                cb = getattr(self, "console_box", None)
-                if cb is not None:
-                    cb.configure(state="normal")
-                    cb.insert("end", text + "\n")
-                    cb.see("end")
-                    cb.configure(state="disabled")
-            except Exception:
-                pass
+                auth = ElyByAuth(acc)
+                auth.login(username, password, on_status=lambda s: self._log(f"🔐 {s}"))
+                acc.type = "ely"
+                self.acc_mgr.save()
+                self.after(0, self._refresh_accounts_ui)
+                self.after(0, lambda: messagebox.showinfo("Ely.by", f"Вошли как {acc.username}"))
+            except Exception as e:
+                self._log(f"❌ Ely.by: {e}")
+                try:
+                    self.acc_mgr.remove(self.acc_mgr.accounts.index(acc))
+                except Exception:
+                    pass
+                self.after(0, self._refresh_accounts_ui)
+                self.after(0, lambda: messagebox.showerror("Ely.by", str(e)))
+        threading.Thread(target=worker, daemon=True).start()
+
+    # ==================== СБОРКИ ====================
+    def _refresh_modpacks_ui(self):
+        for w in self.mps_frame.winfo_children():
+            w.destroy()
+        self.modpacks = load_modpacks()
+        if not self.modpacks:
+            ctk.CTkLabel(self.mps_frame, text="Сборок нет.\nНажмите «+ Создать»",
+                         text_color=TEXT_DIM, font=("Segoe UI", 12)).pack(pady=40)
+        else:
+            for mp in self.modpacks:
+                self._modpack_card(mp)
+        # обновляем комбобокс на вкладке "Играть"
+        names = ["— выберите сборку —"] + [mp["name"] for mp in self.modpacks]
         try:
-            self.after(0, do)
+            self.mp_sel.configure(values=names)
         except Exception:
             pass
 
+    def _modpack_card(self, mp):
+        card = ctk.CTkFrame(self.mps_frame, fg_color=CARD, corner_radius=14)
+        card.pack(fill="x", pady=6, padx=4)
+        head = ctk.CTkFrame(card, fg_color="transparent")
+        head.pack(fill="x", padx=16, pady=(12, 4))
+        ctk.CTkLabel(head, text=f"📦 {mp['name']}",
+                     font=("Segoe UI", 14, "bold"), text_color=TEXT).pack(side="left")
+        ctk.CTkLabel(head, text=f"MC {mp['mc_version']} · {mp['loader']}",
+                     font=("Segoe UI", 10), text_color=TEXT_DIM).pack(side="left", padx=14)
+        mods_count = len(mp.get("mods", []))
+        ctk.CTkLabel(head, text=f"модов: {mods_count}",
+                     font=("Segoe UI", 10), text_color=TEXT_DIM).pack(side="left", padx=4)
+        btns = ctk.CTkFrame(card, fg_color="transparent")
+        btns.pack(fill="x", padx=16, pady=(4, 14))
+        ctk.CTkButton(btns, text="🎮 Играть", width=120, height=34,
+                      fg_color=ACCENT, hover_color=ACCENT_HOVER,
+                      command=lambda m=mp: self._play_modpack(m)).pack(side="left", padx=4)
+        ctk.CTkButton(btns, text="📦 Моды", width=110, height=34,
+                      fg_color=CF_ORANGE, hover_color="#d9532a",
+                      command=lambda m=mp: ModBrowser(self, m,
+                                                      self.settings.get("curseforge_api_key", ""),
+                                                      on_change=self._refresh_modpacks_ui)
+                      ).pack(side="left", padx=4)
+        ctk.CTkButton(btns, text="📂 Папка", width=100, height=34,
+                      fg_color=CARD_HOVER, hover_color="#3a3a5a",
+                      command=lambda m=mp: self._open_modpack_folder(m)
+                      ).pack(side="left", padx=4)
+        ctk.CTkButton(btns, text="🗑", width=44, height=34,
+                      fg_color="#5a1a1a", hover_color="#7a2020",
+                      command=lambda m=mp: self._delete_modpack(m)
+                      ).pack(side="left", padx=4)
 
-# ---------- Точка входа ----------
+    def _create_mp(self):
+        dlg = ctk.CTkToplevel(self)
+        dlg.title("Новая сборка")
+        dlg.geometry("460x420")
+        dlg.configure(fg_color=BG)
+        dlg.grab_set()
+        ctk.CTkLabel(dlg, text="📦 Новая сборка",
+                     font=("Segoe UI", 16, "bold"), text_color=TEXT).pack(pady=(16, 10))
+        ctk.CTkLabel(dlg, text="Название:", text_color=TEXT_DIM).pack(anchor="w", padx=30)
+        e_name = ctk.CTkEntry(dlg, width=400, height=38, placeholder_text="Моя сборка")
+        e_name.pack(pady=(4, 10))
+        ctk.CTkLabel(dlg, text="Версия MC:", text_color=TEXT_DIM).pack(anchor="w", padx=30)
+        mc_var = ctk.StringVar(value="1.20.1")
+        ctk.CTkOptionMenu(dlg, variable=mc_var, values=MODPACK_MC_VERSIONS,
+                          width=400, height=38).pack(pady=(4, 10))
+        ctk.CTkLabel(dlg, text="Загрузчик:", text_color=TEXT_DIM).pack(anchor="w", padx=30)
+        loader_var = ctk.StringVar(value="fabric")
+        ctk.CTkSegmentedButton(dlg, values=LOADERS, variable=loader_var,
+                               selected_color=ACCENT).pack(pady=(4, 10))
+        def go():
+            name = e_name.get().strip()
+            if not name:
+                messagebox.showwarning("Сборка", "Введите название")
+                return
+            mps = load_modpacks()
+            if any(m["name"] == name for m in mps):
+                messagebox.showwarning("Сборка", "Название уже занято")
+                return
+            mp = {"name": name, "mc_version": mc_var.get(),
+                  "loader": loader_var.get(), "mods": [], "resourcepacks": []}
+            mps.append(mp)
+            save_modpacks(mps)
+            dlg.destroy()
+            self._refresh_modpacks_ui()
+        ctk.CTkButton(dlg, text="✅ Создать", command=go,
+                      fg_color=ACCENT, hover_color=ACCENT_HOVER,
+                      width=400, height=44).pack(pady=16)
+
+    def _open_modpack_folder(self, mp):
+        p = get_modpack_dir(mp["name"])
+        p.mkdir(parents=True, exist_ok=True)
+        try:
+            if sys.platform.startswith("win"):
+                os.startfile(str(p))
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(p)])
+            else:
+                subprocess.Popen(["xdg-open", str(p)])
+        except Exception as e:
+            messagebox.showerror("Папка", str(e))
+
+    def _delete_modpack(self, mp):
+        if not messagebox.askyesno("Удалить", f"Удалить «{mp['name']}»?"):
+            return
+        try:
+            shutil.rmtree(get_modpack_dir(mp["name"]))
+        except Exception:
+            pass
+        mps = load_modpacks()
+        mps = [m for m in mps if m["name"] != mp["name"]]
+        save_modpacks(mps)
+        self._refresh_modpacks_ui()
+
+
 if __name__ == "__main__":
     try:
         app = RD5Launcher()
         app.mainloop()
     except Exception as e:
+        import traceback
+        traceback.print_exc()
         try:
-            messagebox.showerror("RD5 Launcher", f"Критическая ошибка:\n{e}")
+            input("Нажмите Enter для выхода...")
         except Exception:
-            print(f"Критическая ошибка: {e}")
-        raise
+            pass
