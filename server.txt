@@ -1,0 +1,6 @@
+mc.reallyworld.me     1.21.11  reallyworld
+mc.funtime.su         26.3     funtime
+mc.anarhoplay.top     26.1     anarhoplay
+hub.holyworld.ru      26.3     holyworld
+mr.aresmine.me        26.4.1   aresmine
+sp.migosmc.net        26.4.1   migosmc
